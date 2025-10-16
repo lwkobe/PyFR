@@ -1,0 +1,1720 @@
+diff --git a/pyfr/backends/openmp/xsmm.py b/pyfr/backends/openmp/xsmm.py
+index b4b2d4eb..e49d09a8 100644
+--- a/pyfr/backends/openmp/xsmm.py
++++ b/pyfr/backends/openmp/xsmm.py
+@@ -1,6 +1,6 @@
+ # -*- coding: utf-8 -*-
+ 
+-from ctypes import byref, cast, c_int, c_double, c_float, c_void_p
++from ctypes import cast, c_int, c_double, c_float, c_void_p
+ 
+ import numpy as np
+ 
+@@ -16,10 +16,14 @@ class XSMMWrappers(LibWrapper):
+     _functions = [
+         (None, 'libxsmm_init'),
+         (None, 'libxsmm_finalize'),
+-        (c_void_p, 'libxsmm_fsspmdm_create', c_int, c_int, c_int, c_int, c_int,
+-         c_int, c_int, c_void_p, c_void_p, c_int, c_void_p),
+-        (None, 'libxsmm_fsspmdm_execute', c_void_p, c_void_p, c_void_p),
+-        (None, 'libxsmm_fsspmdm_destroy', c_void_p)
++        (c_void_p, 'libxsmm_dfsspmdm_create', c_int, c_int, c_int, c_int,
++         c_int, c_int, c_double, c_double, c_int, c_void_p),
++        (c_void_p, 'libxsmm_sfsspmdm_create', c_int, c_int, c_int, c_int,
++         c_int, c_int, c_float, c_float, c_int, c_void_p),
++        (None, 'libxsmm_dfsspmdm_execute', c_void_p, c_void_p, c_void_p),
++        (None, 'libxsmm_sfsspmdm_execute', c_void_p, c_void_p, c_void_p),
++        (None, 'libxsmm_dfsspmdm_destroy', c_void_p),
++        (None, 'libxsmm_sfsspmdm_destroy', c_void_p)
+     ]
+ 
+ 
+@@ -31,18 +35,26 @@ class OpenMPXSMMKernels(OpenMPKernelProvider):
+         self._kerns = {}
+ 
+         # Load and wrap libxsmm
+-        self._wrappers = w = XSMMWrappers()
+-
+-        self._exec_ptr = cast(w.libxsmm_fsspmdm_execute, c_void_p).value
+-        self._nmod = 8 if backend.fpdtype == np.float64 else 16
++        self._wrappers = XSMMWrappers()
++
++        if backend.fpdtype == np.float64:
++            self._nmod = 8
++            self._createfn = self._wrappers.libxsmm_dfsspmdm_create
++            self._execfn = self._wrappers.libxsmm_dfsspmdm_execute
++            self._destroyfn = self._wrappers.libxsmm_dfsspmdm_destroy
++        else:
++            self._nmod = 16
++            self._createfn = self._wrappers.libxsmm_sfsspmdm_create
++            self._execfn = self._wrappers.libxsmm_sfsspmdm_execute
++            self._destroyfn = self._wrappers.libxsmm_sfsspmdm_destroy
+ 
+         # Init
+-        w.libxsmm_init()
++        self._wrappers.libxsmm_init()
+ 
+     def __del__(self):
+         if hasattr(self, '_wrappers'):
+             for blkptr in self._kerns.values():
+-                self._wrappers.libxsmm_fsspmdm_destroy(blkptr)
++                self._destroyfn(blkptr)
+ 
+             self._wrappers.libxsmm_finalize()
+ 
+@@ -80,30 +92,24 @@ class OpenMPXSMMKernels(OpenMPKernelProvider):
+             a_np = np.ascontiguousarray(a.get())
+             m, k = a_np.shape
+ 
+-            if self.backend.fpdtype == np.float64:
+-                xsmm_dtype = 0
+-                alpha, beta = c_double(alpha), c_double(beta)
+-            else:
+-                xsmm_dtype = 1
+-                alpha, beta = c_float(alpha), c_float(beta)
+-
+             # JIT and register an block leaddim size kernel for this matrix
+-            blkptr = self._wrappers.libxsmm_fsspmdm_create(
+-                xsmm_dtype, m, b.leaddim, k, k, ldb, ldc, byref(alpha),
+-                byref(beta), c_is_nt, a_np.ctypes.data
+-            )
++            blkptr = self._createfn(m, b.leaddim, k, k, ldb, ldc, alpha,
++                                    beta, c_is_nt, a_np.ctypes.data)
+             if not blkptr:
+                 raise NotSuitableError('libxssm unable to JIT a kernel')
+ 
+             # Update the cache
+             self._kerns[ckey] = blkptr
+ 
++        # Obtain a pointer to the execute function
++        execptr = cast(self._execfn, c_void_p).value
++
+         # Render our parallel wrapper kernel
+         src = self.backend.lookup.get_template('batch-gemm').render()
+ 
+         # Build
+         batch_gemm = self._build_kernel('batch_gemm', src, 'PPiPiPi')
+-        batch_gemm.set_args(self._exec_ptr, blkptr, b.nblocks, b, b.blocksz,
+-                            out, out.blocksz)
++        batch_gemm.set_args(execptr, blkptr, b.nblocks, b, b.blocksz, out,
++                            out.blocksz)
+ 
+         return OpenMPKernel(mats=[b, out], misc=[self], kernel=batch_gemm)
+diff --git a/pyfr/plugins/integrate.py b/pyfr/plugins/integrate.py
+index 1b3efc35..6cece794 100644
+--- a/pyfr/plugins/integrate.py
++++ b/pyfr/plugins/integrate.py
+@@ -78,6 +78,9 @@ class IntegratePlugin(BasePlugin):
+                 # Default to the quadrature rule of the solution points
+                 r = get_quadrule(ename, rname, eles.nupts)
+                 m0 = None
++            
++            # Gradient matrix
++            m4 = eles.basis.m4
+ 
+             # Locations of each quadrature point
+             ploc = eles.ploc_at_np(r.pts).swapaxes(0, 1)
+@@ -92,7 +95,8 @@ class IntegratePlugin(BasePlugin):
+             rcpdjacs = eles.rcpdjac_at_np(r.pts)[:, eset]
+ 
+             # Save
+-            eleinfo.append((ploc, r.wts[:, None] / rcpdjacs, m0, eset, emask))
++            eleinfo.append((ploc, r.wts[:, None] / rcpdjacs, m0, m4, eset, emask,
++                            eles.PSint, eles.u))
+ 
+     def _prepare_esetmask(self, intg):
+         region = self.cfg.get(self.cfgsect, 'region', '*')
+@@ -135,41 +139,38 @@ class IntegratePlugin(BasePlugin):
+ 
+         # Get the primitive variable names
+         pnames = self.elementscls.privarmap[self.ndims]
++        
+ 
+         # Iterate over each element type in the simulation
+         for i, (soln, eleinfo) in enumerate(zip(intg.soln, self.eleinfo)):
+-            plocs, wts, m0, eset, emask = eleinfo
++            plocs, wts, m0, m4, eset, emask, PSint, u = eleinfo
++
+ 
+             # Subset and transpose the solution
+             soln = soln[..., eset].swapaxes(0, 1)
++            soln = self.elementscls.con_to_pri(soln, self.cfg, PSint, u, self.ndims)
+ 
+             # Interpolate the solution to the quadrature points
+             if m0 is not None:
+                 soln = m0 @ soln
+ 
+-            # Convert from conservative to primitive variables
+-            psolns = self.elementscls.con_to_pri(soln, self.cfg)
+ 
+             # Prepare the substitutions dictionary
+-            subs = dict(zip(pnames, psolns), t=intg.tcurr)
++            subs = dict(zip(pnames, soln), t=intg.tcurr)
+             subs |= dict(zip('xyz', plocs))
+ 
+             # Prepare any required gradients
+             if self._gradpinfo:
+                 # Compute the gradients
+-                grad_soln = np.rollaxis(intg.grad_soln[i], 2)[..., eset]
++                grad_soln = m4 @ soln
+ 
+                 # Interpolate the gradients to the quadrature points
+                 if m0 is not None:
+                     grad_soln = m0 @ grad_soln
+ 
+-                # Transform from conservative to primitive gradients
+-                pgrads = self.elementscls.grad_con_to_pri(soln, grad_soln,
+-                                                          self.cfg)
+-
+                 # Add them to the substitutions dictionary
+                 for pname, idx in self._gradpinfo:
+-                    for dim, grad in zip('xyz', pgrads[idx]):
++                    for dim, grad in zip('xyz', grad_soln[idx]):
+                         subs[f'grad_{pname}_{dim}'] = grad
+ 
+             for j, v in enumerate(self.exprs):
+diff --git a/pyfr/pyfr b/pyfr/pyfr
+deleted file mode 120000
+index 5a427d19..00000000
+--- a/pyfr/pyfr
++++ /dev/null
+@@ -1 +0,0 @@
+-__main__.py
+\ No newline at end of file
+diff --git a/pyfr/pyfr b/pyfr/pyfr
+new file mode 100644
+index 00000000..5a427d19
+--- /dev/null
++++ b/pyfr/pyfr
+@@ -0,0 +1 @@
++__main__.py
+\ No newline at end of file
+diff --git a/pyfr/solvers/__init__.py b/pyfr/solvers/__init__.py
+index 6f730ac3..cfceebd1 100644
+--- a/pyfr/solvers/__init__.py
++++ b/pyfr/solvers/__init__.py
+@@ -4,6 +4,7 @@ from pyfr.integrators import get_integrator
+ from pyfr.solvers.aceuler import ACEulerSystem
+ from pyfr.solvers.acnavstokes import ACNavierStokesSystem
+ from pyfr.solvers.base import BaseSystem
++from pyfr.solvers.bgk import BGKSystem
+ from pyfr.solvers.euler import EulerSystem
+ from pyfr.solvers.navstokes import NavierStokesSystem
+ from pyfr.util import subclass_where
+diff --git a/pyfr/solvers/base/elements.py b/pyfr/solvers/base/elements.py
+index 4aec3c8d..8ef9ab1e 100644
+--- a/pyfr/solvers/base/elements.py
++++ b/pyfr/solvers/base/elements.py
+@@ -31,9 +31,6 @@ class BaseElements:
+         if ndims != basiscls.ndims or ndims not in self.privarmap:
+             raise ValueError('Invalid element matrix dimensions')
+ 
+-        # Determine the number of dynamical variables
+-        self.nvars = len(self.privarmap[ndims])
+-
+         # Instantiate the basis class
+         self.basis = basis = basiscls(nspts, cfg)
+ 
+@@ -75,8 +72,7 @@ class BaseElements:
+         self.scal_upts = np.empty((self.nupts, self.nvars, self.neles))
+ 
+         # Convert from primitive to conservative form
+-        for i, v in enumerate(self.pri_to_con(ics, self.cfg)):
+-            self.scal_upts[:, i, :] = v
++        self.scal_upts = self.pri_to_con(ics, self.cfg)
+ 
+     def set_ics_from_soln(self, solnmat, solncfg):
+         # Recreate the existing solution basis
+diff --git a/pyfr/solvers/base/inters.py b/pyfr/solvers/base/inters.py
+index 603b0027..7d551712 100644
+--- a/pyfr/solvers/base/inters.py
++++ b/pyfr/solvers/base/inters.py
+@@ -16,6 +16,10 @@ class BaseInters:
+         self._be = be
+         self.elemap = elemap
+         self.cfg = cfg
++        self.u = next(iter(elemap.values())).u
++        self.PSint = next(iter(elemap.values())).PSint
++        self.umat = next(iter(elemap.values())).umat
++        self.M = next(iter(elemap.values())).M
+ 
+         # Get the number of dimensions and variables
+         self.ndims = next(iter(elemap.values())).ndims
+diff --git a/pyfr/solvers/baseadvec/elements.py b/pyfr/solvers/baseadvec/elements.py
+index 6f9fbb9a..8503c555 100644
+--- a/pyfr/solvers/baseadvec/elements.py
++++ b/pyfr/solvers/baseadvec/elements.py
+@@ -11,8 +11,8 @@ class BaseAdvectionElements(BaseElements):
+         else:
+             bufs = {'scal_fpts', 'vect_upts'}
+ 
+-        if self._soln_in_src_exprs:
+-            bufs |= {'scal_upts_cpy'}
++        # if self._soln_in_src_exprs:
++        bufs |= {'scal_upts_cpy'}
+ 
+         return bufs
+ 
+@@ -74,10 +74,9 @@ class BaseAdvectionElements(BaseElements):
+         plocupts = self.ploc_at('upts') if plocsrc else None
+         solnupts = self._scal_upts_cpy if solnsrc else None
+ 
+-        if solnsrc:
+-            kernels['copy_soln'] = lambda uin: self._be.kernel(
+-                'copy', self._scal_upts_cpy, self.scal_upts[uin]
+-            )
++        kernels['copy_soln'] = lambda uin: self._be.kernel(
++            'copy', self._scal_upts_cpy, self.scal_upts[uin]
++        )
+ 
+         kernels['negdivconf'] = lambda fout: self._be.kernel(
+             'negdivconf', tplargs=srctplargs,
+diff --git a/pyfr/solvers/baseadvec/system.py b/pyfr/solvers/baseadvec/system.py
+index f679c13b..98dfd54f 100644
+--- a/pyfr/solvers/baseadvec/system.py
++++ b/pyfr/solvers/baseadvec/system.py
+@@ -15,8 +15,11 @@ class BaseAdvectionSystem(BaseSystem):
+         g1 = self.backend.graph()
+         g1.add_mpi_reqs(m['scal_fpts_recv'])
+ 
++        # Apply positivity-preserving limiter
++        g1.add_all(k['eles/limiter'])
++
+         # Interpolate the solution to the flux points
+-        g1.add_all(k['eles/disu'])
++        g1.add_all(k['eles/disu'], deps=k['eles/limiter'])
+ 
+         # Pack and send these interpolated solutions to our neighbours
+         g1.add_all(k['mpiint/scal_fpts_pack'], deps=k['eles/disu'])
+@@ -29,14 +32,14 @@ class BaseAdvectionSystem(BaseSystem):
+         g1.add_all(k['bcint/comm_flux'], deps=k['eles/disu'])
+ 
+         # Make a copy of the solution (if used by source terms)
+-        g1.add_all(k['eles/copy_soln'])
++        g1.add_all(k['eles/copy_soln'], deps=k['eles/limiter'])
+ 
+         # Interpolate the solution to the quadrature points
+-        g1.add_all(k['eles/qptsu'])
++        g1.add_all(k['eles/qptsu'], deps=k['eles/limiter'])
+ 
+         # Compute the transformed flux
+         for l in k['eles/tdisf_curved'] + k['eles/tdisf_linear']:
+-            g1.add(l, deps=deps(l, 'eles/qptsu'))
++            g1.add(l, deps=deps(l, 'eles/qptsu', 'eles/limiter'))
+ 
+         # Compute the transformed divergence of the partially corrected flux
+         for l in k['eles/tdivtpcorf']:
+diff --git a/pyfr/solvers/bgk/__init__.py b/pyfr/solvers/bgk/__init__.py
+new file mode 100644
+index 00000000..1d35b3a3
+--- /dev/null
++++ b/pyfr/solvers/bgk/__init__.py
+@@ -0,0 +1,3 @@
++# -*- coding: utf-8 -*-
++
++from pyfr.solvers.bgk.system import BGKSystem
+diff --git a/pyfr/solvers/bgk/elements.py b/pyfr/solvers/bgk/elements.py
+new file mode 100644
+index 00000000..a20cb078
+--- /dev/null
++++ b/pyfr/solvers/bgk/elements.py
+@@ -0,0 +1,381 @@
++# -*- coding: utf-8 -*-
++
++from ctypes.wintypes import PSIZE
++from pyfr.solvers.baseadvec import BaseAdvectionElements
++import numpy as np
++from math import gamma as gamma_func
++
++def setup_BGK(cfg, ndims):
++    Nr = cfg.getint('solver', 'Nr')
++    Nt = cfg.getint('solver', 'Nt')
++    if ndims == 3:
++        Np = cfg.getint('solver', 'Np')
++
++    rmax = cfg.getfloat('solver', 'rmax')
++    u0 = cfg.getfloat('solver', 'u0')
++    v0 = cfg.getfloat('solver', 'v0')
++    if ndims == 3:
++        w0 = cfg.getfloat('solver', 'w0')
++
++    delta = cfg.getint('solver', 'delta', 0)
++    if delta != 0:
++        zmax = cfg.getfloat('solver', 'zmax')
++        Nz = cfg.getint('solver', 'Nz')
++
++    if ndims == 2:
++        if delta:
++            nvars = Nr*Nt*Nz
++            u = np.zeros((nvars, ndims + 1))
++            w = np.zeros((nvars))
++
++            [gauss_pts_x, gauss_wts_x] = np.polynomial.legendre.leggauss(Nr)
++
++            ur = 0.5*(gauss_pts_x + 1)*rmax
++            wts_r = (gauss_wts_x/2.0)*ur
++
++            ut = np.linspace(-np.pi, np.pi, Nt, endpoint=False)
++            wts_t = np.ones_like(ut)/len(ut)
++
++            
++            [gauss_pts_z, gauss_wts_z] = np.polynomial.legendre.leggauss(Nz)
++            uz = 0.5*(gauss_pts_z + 1)*zmax
++            wts_z = (gauss_wts_z/2.0)*zmax
++
++            ux = u0 + np.outer(ur, np.cos(ut))
++            uy = v0 + np.outer(ur, np.sin(ut))
++            wts = np.outer(wts_z, np.outer(wts_r, wts_t))
++
++            [uxx, uzz] = np.meshgrid(ux, uz)
++            [uyy, uzz] = np.meshgrid(uy, uz)
++
++            u[:,0] = np.reshape(uxx, (-1))
++            u[:,1] = np.reshape(uyy, (-1))
++            u[:,2] = np.reshape(uzz, (-1))
++
++            w = np.reshape(wts, (-1))
++
++            PSint = w*(2*np.pi*rmax)
++        else:
++            nvars = Nr*Nt
++            u = np.zeros((nvars, ndims))
++            w = np.zeros((nvars))
++
++            [gauss_pts_x, gauss_wts_x] = np.polynomial.legendre.leggauss(Nr)
++
++            ur = 0.5*(gauss_pts_x + 1)*rmax
++            wts_r = (gauss_wts_x/2.0)*ur
++
++            ut = np.linspace(-np.pi, np.pi, Nt, endpoint=False)
++            wts_t = np.ones_like(ut)/len(ut)
++
++            ux = u0 + np.outer(ur, np.cos(ut))
++            uy = v0 + np.outer(ur, np.sin(ut))
++            wts = np.outer(wts_r, wts_t)            
++
++            u[:,0] = np.reshape(ux, (-1))
++            u[:,1] = np.reshape(uy, (-1))
++            w = np.reshape(wts, (-1))
++
++            PSint = w*(2*np.pi*rmax)
++
++    elif ndims == 3:
++        nvars = Nr*Nt*Np
++        u = np.zeros((nvars, ndims))
++        w = np.zeros((nvars))
++
++        [gauss_pts_x, gauss_wts_x] = np.polynomial.legendre.leggauss(Nr)
++
++        ur = 0.5*(gauss_pts_x + 1)*rmax
++        wts_r = (0.5*gauss_wts_x)*ur**2
++
++        ut = np.linspace(0, np.pi, Nt+1, endpoint=True)
++        ut = 0.5*(ut[1:] + ut[:-1])
++        wts_t = np.sin(ut)
++        wts_t /= np.sum(wts_t)
++
++        up = np.linspace(0, 2*np.pi, Np+1, endpoint=True)
++        up = 0.5*(up[1:] + up[:-1])
++        wts_p = np.ones_like(up)/len(up)
++
++        ux = u0 + np.outer(np.outer(ur, np.sin(ut)),       np.cos(up))
++        uy = v0 + np.outer(np.outer(ur, np.sin(ut)),       np.sin(up))
++        uz = w0 + np.outer(np.outer(ur, np.cos(ut)), np.ones_like(up))
++
++        wts = np.outer(np.outer(wts_r, wts_t), wts_p)
++
++        u[:,0] = np.reshape(ux, (-1))
++        u[:,1] = np.reshape(uy, (-1))
++        u[:,2] = np.reshape(uz, (-1))
++        w = np.reshape(wts, (-1))
++
++        PSint = w*(4.*np.pi*rmax)
++
++    psi = np.zeros((nvars, ndims+2))
++    for i in range(nvars):
++        psi[i, 0] = 1
++        for j in range(ndims):
++            psi[i, 1+j] = u[i, j]
++
++        if delta != 0:
++            psi[i, -1] = 0.5*np.linalg.norm(u[i,:-1])**2 + u[i,-1]
++        else:
++            psi[i, -1] = 0.5*np.linalg.norm(u[i,:])**2
++    
++    return [u, PSint, psi]
++    
++def iterate_DVM(Uloc, u, ndims, moments, PSint, gamma, niters, delta):
++    if delta != 0:
++        def compute_discrete_maxwellian(alpha):
++            # Compute the macro/micro velocity defect
++            dv2 =  (u[...,0] - alpha[2])**2
++            dv2 += (u[...,1] - alpha[3])**2
++            if ndims == 3:
++                dv2 += (u[...,2] - alpha[4])**2
++
++            Mv = (alpha[0]*np.exp(-alpha[1]*dv2))
++
++            theta = 1.0/(2.0*alpha[1])
++            zeta = u[...,-1]
++            lam = 1.0/gamma_func(delta/2.0)
++            Me = lam*(zeta/theta)**(0.5*delta - 1.)*(1./theta)*np.exp(-zeta/theta)
++
++            M = Mv*Me
++
++            return M
++    else:
++        def compute_discrete_maxwellian(alpha):
++            # Compute the macro/micro velocity defect
++            dv2 =  (u[...,0] - alpha[2])**2
++            dv2 += (u[...,1] - alpha[3])**2
++            if ndims == 3:
++                dv2 += (u[...,2] - alpha[4])**2
++
++            M = (alpha[0]*np.exp(-alpha[1]*dv2))
++            return M
++    
++    # Change local variables into alpha vector
++    if ndims == 2:
++        [rholoc, rhouloc, rhovloc, Eloc] = Uloc
++        p = (gamma - 1.)*(Eloc - 0.5*(rhouloc**2 + rhovloc**2)/rholoc)
++        theta = p/rholoc
++        alpha = np.zeros(ndims+2)
++
++        alpha[0] = rholoc/(2*np.pi*theta)**(ndims/2.0) # A
++        alpha[1] = 1.0/(2*theta) # B
++        alpha[2] = rhouloc/rholoc # C,D,E
++        alpha[3] = rhovloc/rholoc # C,D,E
++    elif ndims == 3:
++        [rholoc, rhouloc, rhovloc, rhowloc, Eloc] = Uloc
++        p = (gamma - 1.)*(Eloc - 0.5*(rhouloc**2 + rhovloc**2 + rhowloc**2)/rholoc)
++        theta = p/rholoc
++        alpha = np.zeros(ndims+2)
++
++        alpha[0] = rholoc/(2*np.pi*theta)**(ndims/2.0) # A
++        alpha[1] = 1.0/(2*theta) # B
++        alpha[2] = rhouloc/rholoc # C,D,E
++        alpha[3] = rhovloc/rholoc # C,D,E
++        alpha[4] = rhowloc/rholoc # C,D,E
++
++    Mloc = compute_discrete_maxwellian(alpha)
++
++    # Perform Newton iterations to find optimal Maxwellian
++    F = [0.0]*(ndims+2)
++    for _ in range(niters):
++        # Derivatives with respect to alpha
++        Q = [None]*(ndims+2)
++        Q[0] = 1.0/alpha[0]
++        if ndims == 2:
++            Q[1] = -((u[...,0] - alpha[2])**2 + (u[...,1] - alpha[3])**2)
++            Q[2] = 2*alpha[1]*(u[...,0] - alpha[2])
++            Q[3] = 2*alpha[1]*(u[...,1] - alpha[3])
++        elif ndims == 3:
++            Q[1] = -((u[...,0] - alpha[2])**2 + (u[...,1] - alpha[3])**2 + (u[...,2] - alpha[4])**2)
++            Q[2] = 2*alpha[1]*(u[...,0] - alpha[2])
++            Q[3] = 2*alpha[1]*(u[...,1] - alpha[3])
++            Q[4] = 2*alpha[1]*(u[...,2] - alpha[4])
++        
++        if delta:
++            Q[1] += (delta - 4*u[:,-1]*alpha[1])/(2*alpha[1])
++        
++        J = np.zeros((ndims+2, ndims+2))
++        for ivar in range(ndims+2):
++            psiM = moments[:,ivar]*Mloc
++            F[ivar] = np.dot(PSint, psiM) - Uloc[ivar]
++            for jvar in range(ndims+2):
++                J[ivar, jvar] = np.dot(PSint, Q[jvar]*psiM)
++
++        alpha = alpha - np.linalg.inv(J) @ F
++        Mloc = compute_discrete_maxwellian(alpha)
++    if np.max(F) > 1e-6:
++        print('Did not converge: ', F)
++    return Mloc
++
++class BGKElements(BaseAdvectionElements):    
++    formulations = ['std', 'dual']
++
++    privarmap = {2: ['rho', 'u', 'v', 'p'],
++                 3: ['rho', 'u', 'v', 'w', 'p']}
++
++    convarmap = {2: ['1'],
++                 3: ['1']}
++
++    dualcoeffs = convarmap
++
++    visvarmap = {
++        2: [('density', ['rho']),
++            ('velocity', ['u', 'v']),
++            ('pressure', ['p'])],
++        3: [('density', ['rho']),
++            ('velocity', ['u', 'v', 'w']),
++            ('pressure', ['p'])]
++    }
++
++
++    def __init__(self, basiscls, eles, cfg):
++        self.ndims = eles.shape[2]
++
++        [self.u, self.PSint, self.moments] = setup_BGK(cfg, self.ndims)
++        self.nvars = len(self.u)
++        
++        self.iterate_ICs = cfg.getbool('solver', 'iterate_ICs', True)
++        self.delta = cfg.getint('solver', 'delta')
++
++        super().__init__(basiscls, eles, cfg)
++
++    # Initial Maxwellian state
++    def pri_to_con(self, pris, cfg):
++        rho, U, p = pris[0], pris[1:-1], pris[-1]
++        
++        # Multiply velocity components by rho
++        rhoUs = [rho*c for c in U]
++
++        # Compute the internal/total energy
++        gamma = cfg.getfloat('constants', 'gamma')
++        E = p/(gamma - 1) + 0.5*rho*sum(c*c for c in U)
++        M = np.zeros((self.nupts, self.nvars, self.neles))
++        
++        # (nupts, _, nelems) = np.shape(M)
++
++        niters = 5 if self.iterate_ICs else 0 # Large iteration count for ICs
++        for uidx in range(self.nupts):
++            for eidx in range(self.neles):
++                # Get local variables
++                rholoc = rho if np.isscalar(rho) else rho[uidx, eidx] 
++                rhouloc = rhoUs[0] if np.isscalar(rhoUs[0]) else rhoUs[0][uidx, eidx] 
++                rhovloc = rhoUs[1] if np.isscalar(rhoUs[1]) else rhoUs[1][uidx, eidx]
++                if self.ndims == 3:
++                    rhowloc = rhoUs[2] if np.isscalar(rhoUs[2]) else rhoUs[2][uidx, eidx]
++                Eloc = E if np.isscalar(E) else E[uidx, eidx]
++
++                if self.ndims == 2:
++                    Uloc = [rholoc, rhouloc, rhovloc, Eloc]
++                elif self.ndims == 3:
++                    Uloc = [rholoc, rhouloc, rhovloc, rhowloc, Eloc]
++
++                # Compute local Maxwellian
++                M[uidx, :, eidx] = iterate_DVM(Uloc, self.u, self.ndims, self.moments, self.PSint, gamma, niters, self.delta)
++
++        return M
++
++    @staticmethod
++    def con_to_pri(cons, cfg, PSint, u, ndims):
++        f = cons
++
++        rho = np.dot(PSint, f.swapaxes(0,1))
++
++        Vs = []
++        for i in range(ndims):
++            rhoU = np.dot(PSint, (f.swapaxes(0,2)*u[:,i]).swapaxes(1,2)).T
++            Vs.append(rhoU/rho)
++
++        idofs = len(u.T) != ndims
++
++        if idofs:
++            E = np.dot(PSint, 0.5*(f.swapaxes(0,2)*np.linalg.norm(u[:,:-1], axis=1)**2).swapaxes(1,2)).T
++            E += np.dot(PSint, (f.swapaxes(0,2)*u[:,-1]).swapaxes(1,2)).T
++        else:
++            E = np.dot(PSint, 0.5*(f.swapaxes(0,2)*np.linalg.norm(u, axis=1)**2).swapaxes(1,2)).T
++
++        # Compute the pressure
++        gamma = cfg.getfloat('constants', 'gamma')
++        p = (gamma - 1)*(E - 0.5*rho*sum(v*v for v in Vs))
++
++        return [rho] + Vs + [p]
++
++    def set_backend(self, *args, **kwargs):
++        super().set_backend(*args, **kwargs)
++
++        # Register our flux kernels
++        self._be.pointwise.register('pyfr.solvers.bgk.kernels.tflux')
++        self._be.pointwise.register('pyfr.solvers.bgk.kernels.tfluxlin')
++        self._be.pointwise.register('pyfr.solvers.bgk.kernels.negdivconfbgk')
++        self._be.pointwise.register('pyfr.solvers.bgk.kernels.limiter')
++
++        ub = self.basis.ubasis
++        meanweights = ub.invvdm[:,0]/np.sum(ub.invvdm[:,0])
++        self.niters = self.cfg.getint('solver', 'niters')
++
++        self.umat = self._be.const_matrix(self.u)
++        self.M = self._be.const_matrix(np.reshape(self.PSint, (1, -1)))
++        lam = 1.0/gamma_func(self.delta/2.0) if self.delta else 1.0
++        
++        # Template parameters for the flux kernels
++        tplargs = {
++            'ndims': self.ndims, 'nupts': self.nupts, 
++            'nvars': self.nvars, 'nverts': len(self.basis.linspts), 
++            'c': self.cfg.items_as('constants', float),
++            'jac_exprs': self.basis.jac_exprs, 
++            'u': self.u, 'moments': self.moments, 'PSint': self.PSint,
++            'srcex': self._src_exprs, 'pi': np.pi,
++            'tau': self.cfg.getfloat('constants', 'tau'), 'niters': self.niters,
++            'wts': meanweights, 'delta': self.delta, 'lam': lam
++        }
++
++        # Helpers
++        c, l = 'curved', 'linear'
++        r, s = self._mesh_regions, self._slice_mat
++
++        if c in r and 'flux' not in self.antialias:
++            self.kernels['tdisf_curved'] = lambda uin: self._be.kernel(
++                'tflux', tplargs=tplargs, dims=[self.nupts, r[c]],
++                f=s(self.scal_upts[uin], c), F=s(self._vect_upts, c),
++                smats=self.curved_smat_at('upts'), u=self.umat
++            )
++        elif c in r:
++            self.kernels['tdisf_curved'] = lambda: self._be.kernel(
++                'tflux', tplargs=tplargs, dims=[self.nqpts, r[c]],
++                f=s(self._scal_qpts, c), F=s(self._vect_qpts, c),
++                smats=self.curved_smat_at('qpts'), u=self.umat
++            )
++
++        if l in r and 'flux' not in self.antialias:
++            self.kernels['tdisf_linear'] = lambda uin: self._be.kernel(
++                'tfluxlin', tplargs=tplargs, dims=[self.nupts, r[l]],
++                f=s(self.scal_upts[uin], l), F=s(self._vect_upts, l),
++                verts=self.ploc_at('linspts', l), upts=self.upts,
++                u=self.umat
++            )
++        elif l in r:
++            self.kernels['tdisf_linear'] = lambda: self._be.kernel(
++                'tfluxlin', tplargs=tplargs, dims=[self.nqpts, r[l]],
++                f=s(self._scal_qpts, l), F=s(self._vect_qpts, l),
++                verts=self.ploc_at('linspts', l), upts=self.qpts,
++                u=self.umat
++            )
++
++        plocsrc = self._ploc_in_src_exprs
++        plocupts = self.ploc_at('upts') if plocsrc else None
++    
++        self.kernels['negdivconf'] = lambda fout: self._be.kernel(
++            'negdivconfbgk', tplargs=tplargs,
++            dims=[self.nupts, self.neles], tdivtconf=self.scal_upts[fout],
++            rcpdjac=self.rcpdjac_at('upts'), ploc=plocupts, f=self._scal_upts_cpy,
++            u=self.umat, M=self.M
++        )
++
++        # Positivity-preserving squeeze limiter
++        if self.cfg.getbool('solver', 'limiter', False):
++            self.kernels['limiter'] = lambda uin: self._be.kernel(
++                'limiter', tplargs=tplargs,
++                dims=[self.neles], f=self.scal_upts[uin]
++            )
+\ No newline at end of file
+diff --git a/pyfr/solvers/bgk/inters.py b/pyfr/solvers/bgk/inters.py
+new file mode 100644
+index 00000000..1f0c2a74
+--- /dev/null
++++ b/pyfr/solvers/bgk/inters.py
+@@ -0,0 +1,123 @@
++# -*- coding: utf-8 -*-
++
++from pyfr.solvers.baseadvec import (BaseAdvectionIntInters,
++                                    BaseAdvectionMPIInters,
++                                    BaseAdvectionBCInters)
++
++import numpy as np
++from math import gamma as gamma_func
++
++def reflect2D(side, Nr, Nt, Nz=1):
++      N = Nr*Nt*Nz
++      pairs = np.zeros(N, dtype=int)
++
++      assert Nt % 4 == 0, 'Nt must be div4 for wall BCs.'
++
++      if side == 'lr':
++            tpairs = np.linspace(0, Nt-1, Nt, dtype=int)[::-1]
++            tpairs = np.roll(tpairs, Nt//2 + 1) 
++      elif side == 'ud':
++            tpairs = np.linspace(0, Nt-1, Nt, dtype=int)[::-1]
++            tpairs = np.roll(tpairs, 1)
++      elif side == 'diagr':
++            tpairs = np.linspace(0, Nt-1, Nt, dtype=int)[::-1]
++            tpairs = np.roll(tpairs, Nt//4 + 1)
++
++      n = 0
++      for i in range(Nz):
++            for j in range(Nr):
++                  for k in range(Nt):
++                        pairs[n + k] = n + tpairs[k]
++                  n += Nt
++      return pairs
++
++class BGKIntInters(BaseAdvectionIntInters):
++    def __init__(self, *args, **kwargs):
++        super().__init__(*args, **kwargs)
++
++        self._be.pointwise.register('pyfr.solvers.bgk.kernels.intcflux')
++
++
++        rsolver = self.cfg.get('solver-interfaces', 'riemann-solver')
++        tplargs = dict(ndims=self.ndims, nvars=self.nvars, rsolver=rsolver,
++                       c=self.c)
++
++        self.kernels['comm_flux'] = lambda: self._be.kernel(
++            'intcflux', tplargs=tplargs, dims=[self.ninterfpts],
++            fl=self._scal_lhs, fr=self._scal_rhs,
++            magnl=self._mag_pnorm_lhs, nl=self._norm_pnorm_lhs,
++            u=self.umat
++        )
++
++
++class BGKMPIInters(BaseAdvectionMPIInters):
++    def __init__(self, *args, **kwargs):
++        super().__init__(*args, **kwargs)
++
++        self._be.pointwise.register('pyfr.solvers.bgk.kernels.mpicflux')
++
++        rsolver = self.cfg.get('solver-interfaces', 'riemann-solver')
++        tplargs = dict(ndims=self.ndims, nvars=self.nvars, rsolver=rsolver,
++                       c=self.c)
++
++        self.kernels['comm_flux'] = lambda: self._be.kernel(
++            'mpicflux', tplargs, dims=[self.ninterfpts],
++            fl=self._scal_lhs, fr=self._scal_rhs,
++            magnl=self._mag_pnorm_lhs, nl=self._norm_pnorm_lhs,
++            u=self.umat
++        )
++
++
++class BGKBaseBCInters(BaseAdvectionBCInters):
++    def __init__(self, *args, **kwargs):
++        super().__init__(*args, **kwargs)
++
++        self._be.pointwise.register('pyfr.solvers.bgk.kernels.bccflux')
++
++        rsolver = self.cfg.get('solver-interfaces', 'riemann-solver')
++        self.niters = self.cfg.getint('solver', 'niters')
++        delta = self.cfg.getint('solver', 'delta')
++        lam = 1.0/gamma_func(delta/2.0) if delta else 0.0
++
++                # Get reflections for wall BCs
++        Nr = self.cfg.getint('solver', 'Nr')
++        Nt = self.cfg.getint('solver', 'Nt')
++        Nz = self.cfg.getint('solver', 'Nz') if delta else 1
++
++        self.LRidxs = reflect2D('lr', Nr, Nt, Nz)
++        self.UDidxs = reflect2D('ud', Nr, Nt, Nz)
++        self.DRidxs = reflect2D('diagr', Nr, Nt, Nz)
++
++        tplargs = dict(ndims=self.ndims, nvars=self.nvars, rsolver=rsolver,
++                       c=self.c, u=self.u, bctype=self.type, niters=self.niters,
++                       pi=np.pi, delta=delta, lam=lam, LRidxs=self.LRidxs, 
++                       UDidxs=self.UDidxs, DRidxs=self.DRidxs)
++        
++        self.kernels['comm_flux'] = lambda: self._be.kernel(
++            'bccflux', tplargs=tplargs, dims=[self.ninterfpts],
++            extrns=self._external_args, fl=self._scal_lhs,
++            magnl=self._mag_pnorm_lhs, nl=self._norm_pnorm_lhs,
++            u=self.umat, M=self.M, **self._external_vals
++        )
++
++class BGKFreeBCInters(BGKBaseBCInters):
++    type = 'free'
++    cflux_state = 'ghost'
++
++class BGKFixedBCInters(BGKBaseBCInters):
++    type = 'fixed'
++
++    def __init__(self, be, lhs, elemap, cfgsect, cfg):
++        super().__init__(be, lhs, elemap, cfgsect, cfg)
++
++        self.c |= self._exp_opts(
++            ['rho', 'p', 'u', 'v', 'w'][:self.ndims + 2], lhs
++        )
++
++class BGKSlipWallBCInters(BGKBaseBCInters):
++    type = 'slip-wall'
++
++class BGKSpecularBCInters(BGKBaseBCInters):
++    type = 'specular'
++
++
+diff --git a/pyfr/solvers/bgk/kernels/__init__.py b/pyfr/solvers/bgk/kernels/__init__.py
+new file mode 100644
+index 00000000..40a96afc
+--- /dev/null
++++ b/pyfr/solvers/bgk/kernels/__init__.py
+@@ -0,0 +1 @@
++# -*- coding: utf-8 -*-
+diff --git a/pyfr/solvers/bgk/kernels/bccflux.mako b/pyfr/solvers/bgk/kernels/bccflux.mako
+new file mode 100644
+index 00000000..10c64321
+--- /dev/null
++++ b/pyfr/solvers/bgk/kernels/bccflux.mako
+@@ -0,0 +1,24 @@
++# -*- coding: utf-8 -*-
++<%inherit file='base'/>
++<%namespace module='pyfr.backends.base.makoutil' name='pyfr'/>
++
++<%include file='pyfr.solvers.bgk.kernels.rsolvers.${rsolver}'/>
++<%include file='pyfr.solvers.bgk.kernels.bcs.${bctype}'/>
++
++<%pyfr:kernel name='bccflux' ndim='1'
++              fl='inout view fpdtype_t[${str(nvars)}]'
++              nl='in fpdtype_t[${str(ndims)}]'
++              magnl='in fpdtype_t'
++              u='in broadcast fpdtype_t[${str(nvars)}][${str(ndims)}]'
++              M='in broadcast fpdtype_t[1][${str(nvars)}]'>
++    // Compute the RHS
++    fpdtype_t fr[${nvars}];
++    ${pyfr.expand('bc_rsolve_state', 'fl', 'nl', 'fr', 'u', 'M')};
++
++    // Perform the Riemann solve
++    fpdtype_t Fn[${nvars}];
++    ${pyfr.expand('rsolve', 'fl', 'fr', 'nl', 'Fn', 'u')};
++
++    // Scale and write out the common normal fluxes
++for (int i = 0; i < ${nvars}; i++) fl[i] = magnl*Fn[i];
++</%pyfr:kernel>
+diff --git a/pyfr/solvers/bgk/kernels/bcs/__init__.py b/pyfr/solvers/bgk/kernels/bcs/__init__.py
+new file mode 100644
+index 00000000..40a96afc
+--- /dev/null
++++ b/pyfr/solvers/bgk/kernels/bcs/__init__.py
+@@ -0,0 +1 @@
++# -*- coding: utf-8 -*-
+diff --git a/pyfr/solvers/bgk/kernels/bcs/diffuse.mako b/pyfr/solvers/bgk/kernels/bcs/diffuse.mako
+new file mode 100644
+index 00000000..7d02eb9b
+--- /dev/null
++++ b/pyfr/solvers/bgk/kernels/bcs/diffuse.mako
+@@ -0,0 +1,106 @@
++# -*- coding: utf-8 -*-
++<%namespace module='pyfr.backends.base.makoutil' name='pyfr'/>
++<%include file='pyfr.solvers.bgk.kernels.dvm'/>
++
++<%pyfr:macro name='bc_rsolve_state' params='fl, nl, fr, u, M' externs='ploc, t'>
++    // Compute left conservative state
++    fpdtype_t wl[${ndims+2}] = {0};
++    for (int i = 0; i < ${nvars}; i++)
++    {
++        wl[0] += fl[i]*M[0][i];
++        wl[1] += fl[i]*M[0][i]*u[i][0];
++        wl[2] += fl[i]*M[0][i]*u[i][1];
++
++        % if ndims == 2:
++            % if delta:
++                wl[3] += fl[i]*M[0][i]*(0.5*(u[i][0]*u[i][0] + u[i][1]*u[i][1]) + u[i][2]);
++            % else:
++                wl[3] += fl[i]*M[0][i]*0.5*(u[i][0]*u[i][0] + u[i][1]*u[i][1])
++            % endif
++        % elif ndims == 3:
++            wl[3] += fl[i]*M[0][i]*u[i][2];            
++            % if delta:
++                w[4] += f[i]*M[0][i]*(0.5*(u[i][0]*u[i][0] + u[i][1]*u[i][1] + u[i][2]*u[i][2]) + u[i][3]);
++            % else:
++                w[4] += f[i]*M[0][i]*0.5*(u[i][0]*u[i][0] + u[i][1]*u[i][1] + u[i][2]*u[i][2]);
++            % endif
++        % endif
++    }
++
++    // Compute primitives
++    fpdtype_t rhol, Ul[${ndims}], pl;
++
++    rhol = wl[0];
++    fpdtype_t invrhol = 1.0/rhol;
++    % for i in range(ndims):
++    Ul[${i}] = invrhol*wl[${i + 1}];
++    % endfor
++    pl = ${c['gamma'] - 1}*(wl[${ndims+1}] - 0.5*rhol*${pyfr.dot('Ul[{i}]', i=ndims)});
++
++    // Compute right state
++    fpdtype_t rhor, Ur[${ndims}], pr;
++    fpdtype_t wr[${ndims+2}];
++    rhor = rhol;
++    
++    wr[0] = rhor;
++    % for i in range(ndims):
++    Ur[${i}] = wr[${i+1}] = 0.0;
++    % endfor
++    pr = pl;
++    wr[${ndims+1}] = pr/(${c['gamma'] - 1}) + 0.5*rhor*${pyfr.dot('Ur[{i}]', i=ndims)};
++    
++    // Compute discrete wall Maxwellian
++    fpdtype_t Mw[${nvars}];
++    fpdtype_t theta = pr/rhor;
++    
++    fpdtype_t alpha[${ndims + 2}];
++    alpha[0] = rhor*pow(${2*pi}*theta, ${-ndims/2.0});
++    alpha[1] = 1.0/(2.0*theta);
++    alpha[2] = Ur[0];
++    alpha[3] = Ur[1];
++    % if ndims == 3:
++    alpha[4] = Ur[2];
++    % endif
++
++    ${pyfr.expand('iterate_DVM', 'alpha', 'wr', 'u', 'M')};
++
++    // Compute mass-preserving scaling factor
++    fpdtype_t eta1 = 0.0;
++    fpdtype_t eta2 = 0.0;
++    fpdtype_t un;
++
++    for (int i = 0; i < ${nvars}; i++)
++    {
++        un = ${pyfr.dot('u[i][{j}]', 'nl[{j}]', j=ndims)};
++        
++        % if ndims == 2:
++            Mw[i] = alpha[0]*exp(-alpha[1]*((u[i][0]-alpha[2])*(u[i][0]-alpha[2]) + (u[i][1]-alpha[3])*(u[i][1]-alpha[3])));
++            % if delta:
++            fpdtype_t theta = 1.0/(2.0*alpha[1]);
++            Mw[i] *= ${lam}*pow(u[i][2]/theta, ${0.5*delta - 1.})*(1./theta)*exp(-u[i][2]/theta);
++            % endif
++        % elif ndims == 3:
++            Mw[i] = alpha[0]*exp(-alpha[1]*((u[i][0]-alpha[2])*(u[i][0]-alpha[2]) + (u[i][1]-alpha[3])*(u[i][1]-alpha[3]) + (u[i][2]-alpha[4])*(u[i][2]-alpha[4])));
++            % if delta:
++            fpdtype_t theta = 1.0/(2.0*alpha[1]);
++            Mw[i] *= ${lam}*pow(u[i][3]/theta, ${0.5*delta - 1.})*(1./theta)*exp(-u[i][3]/theta);
++            % endif
++        % endif
++
++        if (un > 0.0) {
++            eta1 += fl[i]*M[0][i]*abs(un);
++        }
++        else {
++
++            eta2 += Mw[i]*M[0][i]*abs(un);
++        }
++    }
++
++    fpdtype_t eta = eta1/eta2;
++
++    for (int i = 0; i < ${nvars}; i++)
++    {
++        fr[i] = eta*Mw[i];
++    }
++
++</%pyfr:macro>
+diff --git a/pyfr/solvers/bgk/kernels/bcs/fixed.mako b/pyfr/solvers/bgk/kernels/bcs/fixed.mako
+new file mode 100644
+index 00000000..5ca1fff3
+--- /dev/null
++++ b/pyfr/solvers/bgk/kernels/bcs/fixed.mako
+@@ -0,0 +1,47 @@
++# -*- coding: utf-8 -*-
++<%namespace module='pyfr.backends.base.makoutil' name='pyfr'/>
++<%include file='pyfr.solvers.bgk.kernels.dvm'/>
++
++<%pyfr:macro name='bc_rsolve_state' params='fl, nl, fr, u, M' externs='ploc, t'>
++    fpdtype_t w[${ndims + 2}];
++    w[0] = ${c['rho']};
++% for i, v in enumerate('uvw'[:ndims]):
++    w[${i + 1}] = (${c['rho']})*(${c[v]});
++% endfor
++    w[${ndims+1}] = ${c['p']}/${c['gamma'] - 1} +
++                       0.5*(1.0/w[0])*${pyfr.dot('w[{i}]', i=(1, ndims + 1))};
++
++    
++    fpdtype_t rho = ${c['rho']};
++    fpdtype_t p = ${c['p']};
++    fpdtype_t theta = p/rho;
++    
++    fpdtype_t alpha[${ndims + 2}];
++    alpha[0] = rho*pow(${2*pi}*theta, ${-ndims/2.0});
++    alpha[1] = 1.0/(2.0*theta);
++    alpha[2] = ${c['u']};
++    alpha[3] = ${c['v']};
++    % if ndims == 3:
++    alpha[4] = ${c['w']};
++    % endif
++
++    ${pyfr.expand('iterate_DVM', 'alpha', 'w', 'u', 'M')};
++
++    for (int i = 0; i < ${nvars}; i++)
++    {
++        % if ndims == 2:
++            fr[i] = alpha[0]*exp(-alpha[1]*(pow(u[i][0] - alpha[2], 2.0) + pow(u[i][1] - alpha[3], 2.0)));
++            % if delta:
++            fpdtype_t theta = 1.0/(2.0*alpha[1]);
++            fr[i] *= ${lam}*pow(u[i][2]/theta, ${0.5*delta - 1.})*(1./theta)*exp(-u[i][2]/theta);
++            % endif
++        % elif ndims == 3:
++            fr[i] = alpha[0]*exp(-alpha[1]*(pow(u[i][0] - alpha[2], 2.0) + pow(u[i][1] - alpha[3], 2.0) + pow(u[i][2] - alpha[4], 2.0)));
++            % if delta:
++            fpdtype_t theta = 1.0/(2.0*alpha[1]);
++            fr[i] *= ${lam}*pow(u[i][3]/theta, ${0.5*delta - 1.})*(1./theta)*exp(-u[i][3]/theta);
++            % endif
++        % endif
++    }
++    
++</%pyfr:macro>
+diff --git a/pyfr/solvers/bgk/kernels/bcs/free.mako b/pyfr/solvers/bgk/kernels/bcs/free.mako
+new file mode 100644
+index 00000000..b1d01600
+--- /dev/null
++++ b/pyfr/solvers/bgk/kernels/bcs/free.mako
+@@ -0,0 +1,10 @@
++# -*- coding: utf-8 -*-
++<%namespace module='pyfr.backends.base.makoutil' name='pyfr'/>
++
++<%pyfr:macro name='bc_rsolve_state' params='fl, nl, fr, u, M' externs='ploc, t'>
++
++for (int i = 0; i < ${nvars}; i++)
++{
++    fr[i] = fl[i];
++}
++</%pyfr:macro>
+diff --git a/pyfr/solvers/bgk/kernels/bcs/specular.mako b/pyfr/solvers/bgk/kernels/bcs/specular.mako
+new file mode 100644
+index 00000000..1e58f8f0
+--- /dev/null
++++ b/pyfr/solvers/bgk/kernels/bcs/specular.mako
+@@ -0,0 +1,25 @@
++# -*- coding: utf-8 -*-
++<%namespace module='pyfr.backends.base.makoutil' name='pyfr'/>
++<% ntol = 1e-6 %>
++<%pyfr:macro name='bc_rsolve_state' params='fl, nl, fr, u, M' externs='ploc, t'>
++
++// If left/right normal:
++if (abs(abs(nl[0]) - 1.0) < ${ntol} && abs(nl[1]) < ${ntol}) {
++	% for i in range(nvars):
++		fr[${i}] = fl[${LRidxs[i]}];
++	% endfor
++}
++// If up/down normal:
++else if (abs(abs(nl[1]) - 1.0) < ${ntol} && abs(nl[0]) < ${ntol}) {
++	% for i in range(nvars):
++		fr[${i}] = fl[${UDidxs[i]}];
++	% endfor
++}
++// If diag normal:
++else if (abs(-nl[0] - nl[1]) < ${ntol}) {
++	% for i in range(nvars):
++		fr[${i}] = fl[${DRidxs[i]}];
++	% endfor
++}
++
++</%pyfr:macro>
+diff --git a/pyfr/solvers/bgk/kernels/dvm.mako b/pyfr/solvers/bgk/kernels/dvm.mako
+new file mode 100644
+index 00000000..1fbd0732
+--- /dev/null
++++ b/pyfr/solvers/bgk/kernels/dvm.mako
+@@ -0,0 +1,101 @@
++# -*- coding: utf-8 -*-
++<%inherit file='base'/>
++<%namespace module='pyfr.backends.base.makoutil' name='pyfr'/>
++
++<%include file='pyfr.solvers.bgk.kernels.matrices'/>
++
++<%pyfr:macro name='iterate_DVM' params='alpha, w, u, M'>
++    fpdtype_t R[${ndims+2}];
++    fpdtype_t J[${ndims+2}][${ndims+2}], Jinv[${ndims+2}][${ndims+2}];
++    fpdtype_t mmnts[${ndims+2}];
++    fpdtype_t gm;
++    
++    for (int iter = 0; iter < ${niters}; iter++) {
++        // Zero cost-function and Jacobian
++        % for ivar in range(ndims+2):
++            R[${ivar}] = 0; 
++            % for jvar in range(ndims+2):
++                J[${ivar}][${jvar}] = 0; 
++            % endfor
++        % endfor
++
++        // Compute discrete Maxwellian
++        for (int i = 0; i < ${nvars}; i++) {
++            % if ndims == 2:
++                gm = alpha[0]*exp(-alpha[1]*((u[i][0]-alpha[2])*(u[i][0]-alpha[2]) + (u[i][1]-alpha[3])*(u[i][1]-alpha[3])));
++                % if delta:
++                fpdtype_t theta = 1.0/(2.0*alpha[1]);
++                gm *= ${lam}*pow(u[i][2]/theta, ${0.5*delta - 1.})*(1./theta)*exp(-u[i][2]/theta);
++                % endif 
++            % elif ndims == 3:
++                gm = alpha[0]*exp(-alpha[1]*((u[i][0]-alpha[2])*(u[i][0]-alpha[2]) + (u[i][1]-alpha[3])*(u[i][1]-alpha[3]) + (u[i][2]-alpha[4])*(u[i][2]-alpha[4])));
++                % if delta:
++                fpdtype_t theta = 1.0/(2.0*alpha[1]);
++                gm *= ${lam}*pow(u[i][3]/theta, ${0.5*delta - 1.})*(1./theta)*exp(-u[i][3]/theta);
++                % endif 
++            % endif
++
++  
++
++            // Integrate
++            mmnts[0] = 1.0;
++            % if ndims == 2:
++            mmnts[1] = u[i][0];
++            mmnts[2] = u[i][1];
++            mmnts[3] = 0.5*(u[i][0]*u[i][0] + u[i][1]*u[i][1]);
++                % if delta:
++                mmnts[3] += u[i][2];
++                % endif 
++            % elif ndims == 3:
++            mmnts[1] = u[i][0];
++            mmnts[2] = u[i][1];
++            mmnts[3] = u[i][2];
++            mmnts[4] = 0.5*(u[i][0]*u[i][0] + u[i][1]*u[i][1] + u[i][2]*u[i][2]);
++                % if delta:
++                mmnts[4] += u[i][3];
++                % endif 
++            % endif
++
++            % for ivar in range(ndims+2):
++                R[${ivar}] += mmnts[${ivar}]*M[0][i]*gm;
++
++                J[${ivar}][0] += mmnts[${ivar}]*M[0][i]*gm/alpha[0];
++                J[${ivar}][2] += mmnts[${ivar}]*M[0][i]*gm*2*alpha[1]*(u[i][0] - alpha[2]);
++                J[${ivar}][3] += mmnts[${ivar}]*M[0][i]*gm*2*alpha[1]*(u[i][1] - alpha[3]);
++
++                % if ndims == 2:
++                    J[${ivar}][1] += mmnts[${ivar}]*M[0][i]*gm*(-((u[i][0]-alpha[2])*(u[i][0]-alpha[2]) + (u[i][1]-alpha[3])*(u[i][1]-alpha[3])));
++                    
++                    % if delta:
++                    J[${ivar}][1] += mmnts[${ivar}]*M[0][i]*gm*(${delta} - 4*u[i][2]*alpha[1])/(2*alpha[1]);
++                    % endif
++                % elif ndims == 3:
++                    J[${ivar}][1] += mmnts[${ivar}]*M[0][i]*gm*(-((u[i][0]-alpha[2])*(u[i][0]-alpha[2]) + (u[i][1]-alpha[3])*(u[i][1]-alpha[3]) + (u[i][2]-alpha[4])*(u[i][2]-alpha[4])));
++                    J[${ivar}][4] += mmnts[${ivar}]*M[0][i]*gm*2*alpha[1]*(u[i][2] - alpha[4]);
++
++                    % if delta:
++                    J[${ivar}][1] += mmnts[${ivar}]*M[0][i]*gm*(${delta} - 4*u[i][3]*alpha[1])/(2*alpha[1]);
++                    % endif
++                % endif
++            % endfor
++        }
++
++
++        // Get defect
++        % for var in range(ndims+2):
++            R[${var}] -= w[${var}]; 
++        % endfor
++
++        // Compute inverse Jacobian
++        % if ndims == 2:
++            ${pyfr.expand('compute_4x4inverse', 'J', 'Jinv')};
++        % elif ndims == 3:
++            ${pyfr.expand('compute_5x5inverse', 'J', 'Jinv')};
++        % endif
++
++        // Take Newton iteration
++        % for var in range(ndims+2):
++            alpha[${var}] = alpha[${var}] - (${' + '.join('Jinv[{var}][{i}]*R[{i}]'.format(var=var, i=i) for i in range(ndims+2))});
++        % endfor
++    }
++</%pyfr:macro>
+\ No newline at end of file
+diff --git a/pyfr/solvers/bgk/kernels/intcflux.mako b/pyfr/solvers/bgk/kernels/intcflux.mako
+new file mode 100644
+index 00000000..41acfb31
+--- /dev/null
++++ b/pyfr/solvers/bgk/kernels/intcflux.mako
+@@ -0,0 +1,22 @@
++# -*- coding: utf-8 -*-
++<%inherit file='base'/>
++<%namespace module='pyfr.backends.base.makoutil' name='pyfr'/>
++
++<%include file='pyfr.solvers.bgk.kernels.rsolvers.${rsolver}'/>
++
++<%pyfr:kernel name='intcflux' ndim='1'
++              fl='inout view fpdtype_t[${str(nvars)}]'
++              fr='inout view fpdtype_t[${str(nvars)}]'
++              nl='in fpdtype_t[${str(ndims)}]'
++              magnl='in fpdtype_t'
++              u='in broadcast fpdtype_t[${str(nvars)}][${str(ndims)}]'>
++    // Perform the Riemann solve
++    fpdtype_t Fn[${nvars}];
++    ${pyfr.expand('rsolve', 'fl', 'fr', 'nl', 'Fn', 'u')};
++
++    // Scale and write out the common normal fluxes
++for (int i = 0; i < ${nvars}; i++) {
++    fl[i] =  magnl*Fn[i];
++    fr[i] = -magnl*Fn[i];
++}
++</%pyfr:kernel>
+diff --git a/pyfr/solvers/bgk/kernels/limiter.mako b/pyfr/solvers/bgk/kernels/limiter.mako
+new file mode 100644
+index 00000000..cb068b79
+--- /dev/null
++++ b/pyfr/solvers/bgk/kernels/limiter.mako
+@@ -0,0 +1,28 @@
++# -*- coding: utf-8 -*-
++<%inherit file='base'/>
++<%namespace module='pyfr.backends.base.makoutil' name='pyfr'/>
++<%pyfr:kernel name='limiter' ndim='1'
++              f='inout fpdtype_t[${str(nupts)}][${str(nvars)}]'>
++<% eps = 1e-12%>
++
++fpdtype_t avg_f, min_f, beta;
++for (int i = 0; i < ${nvars}; i++){
++    avg_f = ${' + '.join('{jx}*f[{j}][i]'.format(j=j, jx=jx)
++                         for j, jx in enumerate(wts) if jx != 0)};
++
++    min_f = f[0][i];
++    % for j in range(1, nupts):
++    min_f = fmin(min_f, f[${j}][i]);
++    % endfor
++
++    if (min_f < ${eps}) {
++        beta = abs(avg_f/max(avg_f - min_f, ${eps}));
++        beta = fmax(0.0, fmin(beta, 1.0));
++
++        % for j in range(nupts):
++        f[${j}][i] = beta*(f[${j}][i] - avg_f) + avg_f;
++        % endfor
++    }
++}
++
++</%pyfr:kernel>
+diff --git a/pyfr/solvers/bgk/kernels/matrices.mako b/pyfr/solvers/bgk/kernels/matrices.mako
+new file mode 100644
+index 00000000..0282880f
+--- /dev/null
++++ b/pyfr/solvers/bgk/kernels/matrices.mako
+@@ -0,0 +1,154 @@
++# -*- coding: utf-8 -*-
++<%inherit file='base'/>
++<%namespace module='pyfr.backends.base.makoutil' name='pyfr'/>
++
++<%pyfr:macro name='compute_4x4inverse' params='M, Minv'>
++fpdtype_t A2323 = M[2][2] * M[3][3] - M[2][3] * M[3][2] ;
++fpdtype_t A1323 = M[2][1] * M[3][3] - M[2][3] * M[3][1] ;
++fpdtype_t A1223 = M[2][1] * M[3][2] - M[2][2] * M[3][1] ;
++fpdtype_t A0323 = M[2][0] * M[3][3] - M[2][3] * M[3][0] ;
++fpdtype_t A0223 = M[2][0] * M[3][2] - M[2][2] * M[3][0] ;
++fpdtype_t A0123 = M[2][0] * M[3][1] - M[2][1] * M[3][0] ;
++fpdtype_t A2313 = M[1][2] * M[3][3] - M[1][3] * M[3][2] ;
++fpdtype_t A1313 = M[1][1] * M[3][3] - M[1][3] * M[3][1] ;
++fpdtype_t A1213 = M[1][1] * M[3][2] - M[1][2] * M[3][1] ;
++fpdtype_t A2312 = M[1][2] * M[2][3] - M[1][3] * M[2][2] ;
++fpdtype_t A1312 = M[1][1] * M[2][3] - M[1][3] * M[2][1] ;
++fpdtype_t A1212 = M[1][1] * M[2][2] - M[1][2] * M[2][1] ;
++fpdtype_t A0313 = M[1][0] * M[3][3] - M[1][3] * M[3][0] ;
++fpdtype_t A0213 = M[1][0] * M[3][2] - M[1][2] * M[3][0] ;
++fpdtype_t A0312 = M[1][0] * M[2][3] - M[1][3] * M[2][0] ;
++fpdtype_t A0212 = M[1][0] * M[2][2] - M[1][2] * M[2][0] ;
++fpdtype_t A0113 = M[1][0] * M[3][1] - M[1][1] * M[3][0] ;
++fpdtype_t A0112 = M[1][0] * M[2][1] - M[1][1] * M[2][0] ;
++
++fpdtype_t det = M[0][0] * ( M[1][1] * A2323 - M[1][2] * A1323 + M[1][3] * A1223 ) 
++	- M[0][1] * ( M[1][0] * A2323 - M[1][2] * A0323 + M[1][3] * A0223 ) 
++	+ M[0][2] * ( M[1][0] * A1323 - M[1][1] * A0323 + M[1][3] * A0123 ) 
++	- M[0][3] * ( M[1][0] * A1223 - M[1][1] * A0223 + M[1][2] * A0123 ) ;
++det = 1.0 / det;
++
++Minv[0][0] = det *   ( M[1][1] * A2323 - M[1][2] * A1323 + M[1][3] * A1223 );
++Minv[0][1] = det * - ( M[0][1] * A2323 - M[0][2] * A1323 + M[0][3] * A1223 );
++Minv[0][2] = det *   ( M[0][1] * A2313 - M[0][2] * A1313 + M[0][3] * A1213 );
++Minv[0][3] = det * - ( M[0][1] * A2312 - M[0][2] * A1312 + M[0][3] * A1212 );
++Minv[1][0] = det * - ( M[1][0] * A2323 - M[1][2] * A0323 + M[1][3] * A0223 );
++Minv[1][1] = det *   ( M[0][0] * A2323 - M[0][2] * A0323 + M[0][3] * A0223 );
++Minv[1][2] = det * - ( M[0][0] * A2313 - M[0][2] * A0313 + M[0][3] * A0213 );
++Minv[1][3] = det *   ( M[0][0] * A2312 - M[0][2] * A0312 + M[0][3] * A0212 );
++Minv[2][0] = det *   ( M[1][0] * A1323 - M[1][1] * A0323 + M[1][3] * A0123 );
++Minv[2][1] = det * - ( M[0][0] * A1323 - M[0][1] * A0323 + M[0][3] * A0123 );
++Minv[2][2] = det *   ( M[0][0] * A1313 - M[0][1] * A0313 + M[0][3] * A0113 );
++Minv[2][3] = det * - ( M[0][0] * A1312 - M[0][1] * A0312 + M[0][3] * A0112 );
++Minv[3][0] = det * - ( M[1][0] * A1223 - M[1][1] * A0223 + M[1][2] * A0123 );
++Minv[3][1] = det *   ( M[0][0] * A1223 - M[0][1] * A0223 + M[0][2] * A0123 );
++Minv[3][2] = det * - ( M[0][0] * A1213 - M[0][1] * A0213 + M[0][2] * A0113 );
++Minv[3][3] = det *   ( M[0][0] * A1212 - M[0][1] * A0212 + M[0][2] * A0112 );
++</%pyfr:macro>
++
++<%pyfr:macro name='compute_5x5inverse' params='M, Minv'>
++fpdtype_t A3434 = M[3][3] * M[4][4] - M[3][4] * M[4][3] ;
++fpdtype_t A2434 = M[3][2] * M[4][4] - M[3][4] * M[4][2] ;
++fpdtype_t A2334 = M[3][2] * M[4][3] - M[3][3] * M[4][2] ;
++fpdtype_t A1434 = M[3][1] * M[4][4] - M[3][4] * M[4][1] ;
++fpdtype_t A1334 = M[3][1] * M[4][3] - M[3][3] * M[4][1] ;
++fpdtype_t A1234 = M[3][1] * M[4][2] - M[3][2] * M[4][1] ;
++fpdtype_t A0434 = M[3][0] * M[4][4] - M[3][4] * M[4][0] ;
++fpdtype_t A0334 = M[3][0] * M[4][3] - M[3][3] * M[4][0] ;
++fpdtype_t A0234 = M[3][0] * M[4][2] - M[3][2] * M[4][0] ;
++fpdtype_t A0134 = M[3][0] * M[4][1] - M[3][1] * M[4][0] ;
++fpdtype_t A3424 = M[2][3] * M[4][4] - M[2][4] * M[4][3] ;
++fpdtype_t A2424 = M[2][2] * M[4][4] - M[2][4] * M[4][2] ;
++fpdtype_t A2324 = M[2][2] * M[4][3] - M[2][3] * M[4][2] ;
++fpdtype_t A1424 = M[2][1] * M[4][4] - M[2][4] * M[4][1] ;
++fpdtype_t A1324 = M[2][1] * M[4][3] - M[2][3] * M[4][1] ;
++fpdtype_t A1224 = M[2][1] * M[4][2] - M[2][2] * M[4][1] ;
++fpdtype_t A3423 = M[2][3] * M[3][4] - M[2][4] * M[3][3] ;
++fpdtype_t A2423 = M[2][2] * M[3][4] - M[2][4] * M[3][2] ;
++fpdtype_t A2323 = M[2][2] * M[3][3] - M[2][3] * M[3][2] ;
++fpdtype_t A1423 = M[2][1] * M[3][4] - M[2][4] * M[3][1] ;
++fpdtype_t A1323 = M[2][1] * M[3][3] - M[2][3] * M[3][1] ;
++fpdtype_t A1223 = M[2][1] * M[3][2] - M[2][2] * M[3][1] ;
++fpdtype_t A0424 = M[2][0] * M[4][4] - M[2][4] * M[4][0] ;
++fpdtype_t A0324 = M[2][0] * M[4][3] - M[2][3] * M[4][0] ;
++fpdtype_t A0224 = M[2][0] * M[4][2] - M[2][2] * M[4][0] ;
++fpdtype_t A0423 = M[2][0] * M[3][4] - M[2][4] * M[3][0] ;
++fpdtype_t A0323 = M[2][0] * M[3][3] - M[2][3] * M[3][0] ;
++fpdtype_t A0223 = M[2][0] * M[3][2] - M[2][2] * M[3][0] ;
++fpdtype_t A0124 = M[2][0] * M[4][1] - M[2][1] * M[4][0] ;
++fpdtype_t A0123 = M[2][0] * M[3][1] - M[2][1] * M[3][0] ;
++
++fpdtype_t B234234 = M[2][2] * A3434 - M[2][3] * A2434 + M[2][4] * A2334 ;
++fpdtype_t B134234 = M[2][1] * A3434 - M[2][3] * A1434 + M[2][4] * A1334 ;
++fpdtype_t B124234 = M[2][1] * A2434 - M[2][2] * A1434 + M[2][4] * A1234 ;
++fpdtype_t B123234 = M[2][1] * A2334 - M[2][2] * A1334 + M[2][3] * A1234 ;
++fpdtype_t B034234 = M[2][0] * A3434 - M[2][3] * A0434 + M[2][4] * A0334 ;
++fpdtype_t B024234 = M[2][0] * A2434 - M[2][2] * A0434 + M[2][4] * A0234 ;
++fpdtype_t B023234 = M[2][0] * A2334 - M[2][2] * A0334 + M[2][3] * A0234 ;
++fpdtype_t B014234 = M[2][0] * A1434 - M[2][1] * A0434 + M[2][4] * A0134 ;
++fpdtype_t B013234 = M[2][0] * A1334 - M[2][1] * A0334 + M[2][3] * A0134 ;
++fpdtype_t B012234 = M[2][0] * A1234 - M[2][1] * A0234 + M[2][2] * A0134 ;
++fpdtype_t B234134 = M[1][2] * A3434 - M[1][3] * A2434 + M[1][4] * A2334 ;
++fpdtype_t B134134 = M[1][1] * A3434 - M[1][3] * A1434 + M[1][4] * A1334 ;
++fpdtype_t B124134 = M[1][1] * A2434 - M[1][2] * A1434 + M[1][4] * A1234 ;
++fpdtype_t B123134 = M[1][1] * A2334 - M[1][2] * A1334 + M[1][3] * A1234 ;
++fpdtype_t B234124 = M[1][2] * A3424 - M[1][3] * A2424 + M[1][4] * A2324 ;
++fpdtype_t B134124 = M[1][1] * A3424 - M[1][3] * A1424 + M[1][4] * A1324 ;
++fpdtype_t B124124 = M[1][1] * A2424 - M[1][2] * A1424 + M[1][4] * A1224 ;
++fpdtype_t B123124 = M[1][1] * A2324 - M[1][2] * A1324 + M[1][3] * A1224 ;
++fpdtype_t B234123 = M[1][2] * A3423 - M[1][3] * A2423 + M[1][4] * A2323 ;
++fpdtype_t B134123 = M[1][1] * A3423 - M[1][3] * A1423 + M[1][4] * A1323 ;
++fpdtype_t B124123 = M[1][1] * A2423 - M[1][2] * A1423 + M[1][4] * A1223 ;
++fpdtype_t B123123 = M[1][1] * A2323 - M[1][2] * A1323 + M[1][3] * A1223 ;
++fpdtype_t B034134 = M[1][0] * A3434 - M[1][3] * A0434 + M[1][4] * A0334 ;
++fpdtype_t B024134 = M[1][0] * A2434 - M[1][2] * A0434 + M[1][4] * A0234 ;
++fpdtype_t B023134 = M[1][0] * A2334 - M[1][2] * A0334 + M[1][3] * A0234 ;
++fpdtype_t B034124 = M[1][0] * A3424 - M[1][3] * A0424 + M[1][4] * A0324 ;
++fpdtype_t B024124 = M[1][0] * A2424 - M[1][2] * A0424 + M[1][4] * A0224 ;
++fpdtype_t B023124 = M[1][0] * A2324 - M[1][2] * A0324 + M[1][3] * A0224 ;
++fpdtype_t B034123 = M[1][0] * A3423 - M[1][3] * A0423 + M[1][4] * A0323 ;
++fpdtype_t B024123 = M[1][0] * A2423 - M[1][2] * A0423 + M[1][4] * A0223 ;
++fpdtype_t B023123 = M[1][0] * A2323 - M[1][2] * A0323 + M[1][3] * A0223 ;
++fpdtype_t B014134 = M[1][0] * A1434 - M[1][1] * A0434 + M[1][4] * A0134 ;
++fpdtype_t B013134 = M[1][0] * A1334 - M[1][1] * A0334 + M[1][3] * A0134 ;
++fpdtype_t B014124 = M[1][0] * A1424 - M[1][1] * A0424 + M[1][4] * A0124 ;
++fpdtype_t B013124 = M[1][0] * A1324 - M[1][1] * A0324 + M[1][3] * A0124 ;
++fpdtype_t B014123 = M[1][0] * A1423 - M[1][1] * A0423 + M[1][4] * A0123 ;
++fpdtype_t B013123 = M[1][0] * A1323 - M[1][1] * A0323 + M[1][3] * A0123 ;
++fpdtype_t B012134 = M[1][0] * A1234 - M[1][1] * A0234 + M[1][2] * A0134 ;
++fpdtype_t B012124 = M[1][0] * A1224 - M[1][1] * A0224 + M[1][2] * A0124 ;
++fpdtype_t B012123 = M[1][0] * A1223 - M[1][1] * A0223 + M[1][2] * A0123 ;
++
++fpdtype_t det = M[0][0] * ( M[1][1] * B234234 - M[1][2] * B134234 + M[1][3] * B124234 - M[1][4] * B123234 ) 
++	- M[0][1] * ( M[1][0] * B234234 - M[1][2] * B034234 + M[1][3] * B024234 - M[1][4] * B023234 ) 
++	+ M[0][2] * ( M[1][0] * B134234 - M[1][1] * B034234 + M[1][3] * B014234 - M[1][4] * B013234 ) 
++	- M[0][3] * ( M[1][0] * B124234 - M[1][1] * B024234 + M[1][2] * B014234 - M[1][4] * B012234 ) 
++	+ M[0][4] * ( M[1][0] * B123234 - M[1][1] * B023234 + M[1][2] * B013234 - M[1][3] * B012234 ) ;
++det = 1.0 / det;
++
++Minv[0][0] = det *   ( M[1][1] * B234234 - M[1][2] * B134234 + M[1][3] * B124234 - M[1][4] * B123234 );
++Minv[0][1] = det * - ( M[0][1] * B234234 - M[0][2] * B134234 + M[0][3] * B124234 - M[0][4] * B123234 );
++Minv[0][2] = det *   ( M[0][1] * B234134 - M[0][2] * B134134 + M[0][3] * B124134 - M[0][4] * B123134 );
++Minv[0][3] = det * - ( M[0][1] * B234124 - M[0][2] * B134124 + M[0][3] * B124124 - M[0][4] * B123124 );
++Minv[0][4] = det *   ( M[0][1] * B234123 - M[0][2] * B134123 + M[0][3] * B124123 - M[0][4] * B123123 );
++Minv[1][0] = det * - ( M[1][0] * B234234 - M[1][2] * B034234 + M[1][3] * B024234 - M[1][4] * B023234 );
++Minv[1][1] = det *   ( M[0][0] * B234234 - M[0][2] * B034234 + M[0][3] * B024234 - M[0][4] * B023234 );
++Minv[1][2] = det * - ( M[0][0] * B234134 - M[0][2] * B034134 + M[0][3] * B024134 - M[0][4] * B023134 );
++Minv[1][3] = det *   ( M[0][0] * B234124 - M[0][2] * B034124 + M[0][3] * B024124 - M[0][4] * B023124 );
++Minv[1][4] = det * - ( M[0][0] * B234123 - M[0][2] * B034123 + M[0][3] * B024123 - M[0][4] * B023123 );
++Minv[2][0] = det *   ( M[1][0] * B134234 - M[1][1] * B034234 + M[1][3] * B014234 - M[1][4] * B013234 );
++Minv[2][1] = det * - ( M[0][0] * B134234 - M[0][1] * B034234 + M[0][3] * B014234 - M[0][4] * B013234 );
++Minv[2][2] = det *   ( M[0][0] * B134134 - M[0][1] * B034134 + M[0][3] * B014134 - M[0][4] * B013134 );
++Minv[2][3] = det * - ( M[0][0] * B134124 - M[0][1] * B034124 + M[0][3] * B014124 - M[0][4] * B013124 );
++Minv[2][4] = det *   ( M[0][0] * B134123 - M[0][1] * B034123 + M[0][3] * B014123 - M[0][4] * B013123 );
++Minv[3][0] = det * - ( M[1][0] * B124234 - M[1][1] * B024234 + M[1][2] * B014234 - M[1][4] * B012234 );
++Minv[3][1] = det *   ( M[0][0] * B124234 - M[0][1] * B024234 + M[0][2] * B014234 - M[0][4] * B012234 );
++Minv[3][2] = det * - ( M[0][0] * B124134 - M[0][1] * B024134 + M[0][2] * B014134 - M[0][4] * B012134 );
++Minv[3][3] = det *   ( M[0][0] * B124124 - M[0][1] * B024124 + M[0][2] * B014124 - M[0][4] * B012124 );
++Minv[3][4] = det * - ( M[0][0] * B124123 - M[0][1] * B024123 + M[0][2] * B014123 - M[0][4] * B012123 );
++Minv[4][0] = det *   ( M[1][0] * B123234 - M[1][1] * B023234 + M[1][2] * B013234 - M[1][3] * B012234 );
++Minv[4][1] = det * - ( M[0][0] * B123234 - M[0][1] * B023234 + M[0][2] * B013234 - M[0][3] * B012234 );
++Minv[4][2] = det *   ( M[0][0] * B123134 - M[0][1] * B023134 + M[0][2] * B013134 - M[0][3] * B012134 );
++Minv[4][3] = det * - ( M[0][0] * B123124 - M[0][1] * B023124 + M[0][2] * B013124 - M[0][3] * B012124 );
++Minv[4][4] = det *   ( M[0][0] * B123123 - M[0][1] * B023123 + M[0][2] * B013123 - M[0][3] * B012123 );
++</%pyfr:macro>
+\ No newline at end of file
+diff --git a/pyfr/solvers/bgk/kernels/mpicflux.mako b/pyfr/solvers/bgk/kernels/mpicflux.mako
+new file mode 100644
+index 00000000..8e130585
+--- /dev/null
++++ b/pyfr/solvers/bgk/kernels/mpicflux.mako
+@@ -0,0 +1,19 @@
++# -*- coding: utf-8 -*-
++<%inherit file='base'/>
++<%namespace module='pyfr.backends.base.makoutil' name='pyfr'/>
++
++<%include file='pyfr.solvers.bgk.kernels.rsolvers.${rsolver}'/>
++
++<%pyfr:kernel name='mpicflux' ndim='1'
++              fl='inout view fpdtype_t[${str(nvars)}]'
++              fr='in mpi fpdtype_t[${str(nvars)}]'
++              nl='in fpdtype_t[${str(ndims)}]'
++              magnl='in fpdtype_t'
++              u='in broadcast fpdtype_t[${str(nvars)}][${str(ndims)}]'>
++    // Perform the Riemann solve
++    fpdtype_t Fn[${nvars}];
++    ${pyfr.expand('rsolve', 'fl', 'fr', 'nl', 'Fn', 'u')};
++
++    // Scale and write out the common normal fluxes
++for (int i = 0; i < ${nvars}; i++) fl[i] = magnl*Fn[i];
++</%pyfr:kernel>
+diff --git a/pyfr/solvers/bgk/kernels/negdivconfbgk.mako b/pyfr/solvers/bgk/kernels/negdivconfbgk.mako
+new file mode 100644
+index 00000000..d0c7d5ce
+--- /dev/null
++++ b/pyfr/solvers/bgk/kernels/negdivconfbgk.mako
+@@ -0,0 +1,94 @@
++# -*- coding: utf-8 -*-
++<%inherit file='base'/>
++<%namespace module='pyfr.backends.base.makoutil' name='pyfr'/>
++
++<%include file='pyfr.solvers.bgk.kernels.dvm'/>
++
++<%pyfr:kernel name='negdivconfbgk' ndim='2'
++              t='scalar fpdtype_t'
++              tdivtconf='inout fpdtype_t[${str(nvars)}]'
++              ploc='in fpdtype_t[${str(ndims)}]'
++              f='in fpdtype_t[${str(nvars)}]'
++              rcpdjac='in fpdtype_t'
++              u='in broadcast fpdtype_t[${str(nvars)}][${str(ndims)}]'
++              M='in broadcast fpdtype_t[1][${str(nvars)}]'>
++    // Navier-Stokes conserved variables
++    fpdtype_t w[${ndims+2}] = {0};
++
++    for (int j = 0; j < ${nvars}; j++)
++    {
++        w[0] += f[j]*M[0][j];
++
++        % if ndims == 2:
++            w[1] += f[j]*M[0][j]*u[j][0];
++            w[2] += f[j]*M[0][j]*u[j][1];
++
++            % if delta:
++                w[3] += f[j]*M[0][j]*(0.5*(u[j][0]*u[j][0] + u[j][1]*u[j][1]) + u[j][2]);
++            % else:
++                w[3] += f[j]*M[0][j]*0.5*(u[j][0]*u[j][0] + u[j][1]*u[j][1]);
++            % endif
++        % elif ndims == 3:
++            w[1] += f[j]*M[0][j]*u[j][0];
++            w[2] += f[j]*M[0][j]*u[j][1];
++            w[3] += f[j]*M[0][j]*u[j][2];
++
++            % if delta:
++                w[4] += f[j]*M[0][j]*(0.5*(u[j][0]*u[j][0] + u[j][1]*u[j][1] + u[j][2]*u[j][2]) + u[j][3]);
++            % else:
++                w[4] += f[j]*M[0][j]*0.5*(u[j][0]*u[j][0] + u[j][1]*u[j][1] + u[j][2]*u[j][2]);
++            % endif
++        % endif
++
++    }
++
++    // Convert to primitive
++    fpdtype_t rho, U, V, p;
++% if ndims == 2:
++    rho = w[0];
++    U = w[1]/w[0];
++    V = w[2]/w[0];
++    p = ${c['gamma'] - 1.0}*(w[3] - 0.5*rho*(U*U + V*V));
++% elif ndims == 3:
++    fpdtype_t W;
++    rho = w[0];
++    U = w[1]/w[0];
++    V = w[2]/w[0];
++    W = w[3]/w[0];
++    p = ${c['gamma'] - 1.0}*(w[4] - 0.5*rho*(U*U + V*V + W*W));
++% endif
++
++    // Create discrete velocity preserving Maxwellian
++    fpdtype_t alpha[${ndims+2}], g;
++    fpdtype_t theta = p/rho;
++    alpha[0] = rho*pow(${2*pi}*theta, ${-ndims/2.0});
++    alpha[1] = 1.0/(2.0*theta);
++    alpha[2] = U;
++    alpha[3] = V;
++% if ndims == 3:
++    alpha[4] = W;
++% endif 
++
++    ${pyfr.expand('iterate_DVM', 'alpha', 'w', 'u', 'M')};
++
++for (int i = 0; i < ${nvars}; i++)
++{
++    % if ndims == 2:
++        g = alpha[0]*exp(-alpha[1]*((u[i][0]-alpha[2])*(u[i][0]-alpha[2]) + (u[i][1]-alpha[3])*(u[i][1]-alpha[3])));
++        % if delta:
++        fpdtype_t theta = 1.0/(2.0*alpha[1]);
++        g *= ${lam}*pow(u[i][2]/theta, ${0.5*delta - 1.})*(1./theta)*exp(-u[i][2]/theta);
++        % endif
++    % elif ndims == 3:
++        g = alpha[0]*exp(-alpha[1]*((u[i][0]-alpha[2])*(u[i][0]-alpha[2]) + (u[i][1]-alpha[3])*(u[i][1]-alpha[3]) + (u[i][2]-alpha[4])*(u[i][2]-alpha[4])));
++        % if delta:
++        fpdtype_t theta = 1.0/(2.0*alpha[1]);
++        g *= ${lam}*pow(u[i][3]/theta, ${0.5*delta - 1.})*(1./theta)*exp(-u[i][3]/theta);
++        % endif
++    % endif
++
++    tdivtconf[i] = -rcpdjac*tdivtconf[i] + (g - f[i])/${tau};
++}
++
++
++</%pyfr:kernel>
+diff --git a/pyfr/solvers/bgk/kernels/rsolvers/__init__.py b/pyfr/solvers/bgk/kernels/rsolvers/__init__.py
+new file mode 100644
+index 00000000..40a96afc
+--- /dev/null
++++ b/pyfr/solvers/bgk/kernels/rsolvers/__init__.py
+@@ -0,0 +1 @@
++# -*- coding: utf-8 -*-
+diff --git a/pyfr/solvers/bgk/kernels/rsolvers/centered.mako b/pyfr/solvers/bgk/kernels/rsolvers/centered.mako
+new file mode 100644
+index 00000000..50b4eb7f
+--- /dev/null
++++ b/pyfr/solvers/bgk/kernels/rsolvers/centered.mako
+@@ -0,0 +1,18 @@
++# -*- coding: utf-8 -*-
++<%namespace module='pyfr.backends.base.makoutil' name='pyfr'/>
++
++<%pyfr:macro name='rsolve' params='fl, fr, n, nF'>
++    fpdtype_t nFl, nFr, nv;
++
++% for j in range(nvars):
++    nFl = nFr = nv = 0.0;
++    % for i in range(ndims):
++    nFl += n[${i}]*(${-u[j,i]}*fl[${j}]);
++    nFr += n[${i}]*(${-u[j,i]}*fr[${j}]);
++
++    nv += n[${i}]*${u[j,i]};
++    % endfor
++
++    nF[${j}] = 0.5*(nFl + nFr); 
++% endfor
++</%pyfr:macro>
+diff --git a/pyfr/solvers/bgk/kernels/rsolvers/upwind.mako b/pyfr/solvers/bgk/kernels/rsolvers/upwind.mako
+new file mode 100644
+index 00000000..167a108b
+--- /dev/null
++++ b/pyfr/solvers/bgk/kernels/rsolvers/upwind.mako
+@@ -0,0 +1,25 @@
++# -*- coding: utf-8 -*-
++<%namespace module='pyfr.backends.base.makoutil' name='pyfr'/>
++
++<%pyfr:macro name='rsolve' params='fl, fr, n, nF, u'>
++    fpdtype_t nv;
++
++for (int j = 0; j < ${nvars}; j++)
++{
++    nF[j] = nv = 0.0;
++    % for i in range(ndims):
++    nv += n[${i}]*u[j][${i}];
++    % endfor
++
++    if (nv > 0.0) {
++        % for i in range(ndims):
++        nF[j] += n[${i}]*(u[j][${i}]*fl[j]);
++        % endfor
++    }
++    else {
++        % for i in range(ndims):
++        nF[j] += n[${i}]*(u[j][${i}]*fr[j]);
++        % endfor
++    }
++}
++</%pyfr:macro>
+diff --git a/pyfr/solvers/bgk/kernels/tflux.mako b/pyfr/solvers/bgk/kernels/tflux.mako
+new file mode 100644
+index 00000000..ece27131
+--- /dev/null
++++ b/pyfr/solvers/bgk/kernels/tflux.mako
+@@ -0,0 +1,22 @@
++# -*- coding: utf-8 -*-
++<%inherit file='base'/>
++<%namespace module='pyfr.backends.base.makoutil' name='pyfr'/>
++
++<%pyfr:kernel name='tflux' ndim='2'
++              f='in fpdtype_t[${str(nvars)}]'
++              F='out fpdtype_t[${str(ndims)}][${str(nvars)}]'
++              smats='in fpdtype_t[${str(ndims)}][${str(ndims)}]'
++              u='in broadcast fpdtype_t[${str(nvars)}][${str(ndims)}]'>
++    // Compute and transform the fluxes
++    fpdtype_t ftemp[${ndims}];
++for (int j = 0; j < ${nvars}; j++) {
++    % for i in range(ndims):
++    ftemp[${i}] = u[j][${i}]*f[j]; // Flux = u(x,y,t).f(x,y,t)
++    % endfor
++
++    % for i in range(ndims):
++    F[${i}][j] = ${' + '.join(f'smats[{i}][{k}]*ftemp[{k}]' for k in range(ndims))};
++    % endfor
++}
++
++</%pyfr:kernel>
+diff --git a/pyfr/solvers/bgk/kernels/tfluxlin.mako b/pyfr/solvers/bgk/kernels/tfluxlin.mako
+new file mode 100644
+index 00000000..60a74127
+--- /dev/null
++++ b/pyfr/solvers/bgk/kernels/tfluxlin.mako
+@@ -0,0 +1,27 @@
++# -*- coding: utf-8 -*-
++<%inherit file='base'/>
++<%namespace module='pyfr.backends.base.makoutil' name='pyfr'/>
++<%include file='pyfr.solvers.baseadvec.kernels.smats'/>
++
++<%pyfr:kernel name='tfluxlin' ndim='2'
++              f='in fpdtype_t[${str(nvars)}]'
++              F='out fpdtype_t[${str(ndims)}][${str(nvars)}]'
++              verts='in broadcast-col fpdtype_t[${str(nverts)}][${str(ndims)}]'
++              upts='in broadcast-row fpdtype_t[${str(ndims)}]'
++              u='in broadcast fpdtype_t[${str(nvars)}][${str(ndims)}]'>
++    // Compute the S matrices
++    fpdtype_t smats[${ndims}][${ndims}], djac;
++    ${pyfr.expand('calc_smats_detj', 'verts', 'upts', 'smats', 'djac')};
++
++    // Compute and transform the fluxes
++    fpdtype_t ftemp[${ndims}];
++for (int j = 0; j < ${nvars}; j++) {
++    % for i in range(ndims):
++    ftemp[${i}] = u[j][${i}]*f[j]; // Flux = u(x,y,t).f(x,y,t)
++    % endfor
++
++    % for i in range(ndims):
++    F[${i}][j] = ${' + '.join(f'smats[{i}][{k}]*ftemp[{k}]' for k in range(ndims))};
++    % endfor
++}
++</%pyfr:kernel>
+diff --git a/pyfr/solvers/bgk/system.py b/pyfr/solvers/bgk/system.py
+new file mode 100644
+index 00000000..868fdb9d
+--- /dev/null
++++ b/pyfr/solvers/bgk/system.py
+@@ -0,0 +1,15 @@
++# -*- coding: utf-8 -*-
++
++from pyfr.solvers.baseadvec import BaseAdvectionSystem
++from pyfr.solvers.bgk.elements import BGKElements
++from pyfr.solvers.bgk.inters import (BGKIntInters, BGKMPIInters,
++                                     BGKBaseBCInters)
++
++
++class BGKSystem(BaseAdvectionSystem):
++    name = 'bgk'
++
++    elementscls = BGKElements
++    intinterscls = BGKIntInters
++    mpiinterscls = BGKMPIInters
++    bbcinterscls = BGKBaseBCInters
+diff --git a/pyfr/writers/vtk.py b/pyfr/writers/vtk.py
+index 908fd618..ca0827ee 100644
+--- a/pyfr/writers/vtk.py
++++ b/pyfr/writers/vtk.py
+@@ -10,6 +10,8 @@ from pyfr.shapes import BaseShape
+ from pyfr.util import memoize, subclass_where
+ from pyfr.writers import BaseWriter
+ 
++from pyfr.solvers.bgk.elements import setup_BGK
++
+ 
+ class VTKWriter(BaseWriter):
+     # Supported file types and extensions
+@@ -359,6 +361,8 @@ class VTKWriter(BaseWriter):
+     def __init__(self, args):
+         super().__init__(args)
+ 
++        [self.u, self.PSint, self.moments] = setup_BGK(self.cfg, self.ndims)
++
+         self.dtype = np.dtype(args.precision).type
+ 
+         # Divisor for each type element
+@@ -395,7 +399,8 @@ class VTKWriter(BaseWriter):
+ 
+     def _pre_proc_fields_soln(self, name, mesh, soln):
+         # Convert from conservative to primitive variables
+-        return np.array(self.elementscls.con_to_pri(soln, self.cfg))
++        # return np.repeat(np.sum(soln, axis=0)[np.newaxis,...], 5, axis=0)
++        return np.array(self.elementscls.con_to_pri(soln, self.cfg, self.PSint, self.u, self.ndims))
+ 
+     def _pre_proc_fields_scal(self, name, mesh, soln):
+         return soln
